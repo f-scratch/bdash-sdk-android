@@ -93,16 +93,18 @@ final class NotificationTokenStorage {
      * トークンを暗号化して保存する. null / 空文字の場合は削除する.
      * @param token FCM トークン
      */
-    synchronized void saveToken(@Nullable String token) {
+    synchronized boolean saveToken(@Nullable String token) {
         if (TextUtils.isEmpty(token)) {
             clear();
-            return;
+            return true;
         }
         if (writeToken(token)) {
             // 新しいトークンが保存できた時点で旧データは不要になるため、移行を完了扱いにする
             finishLegacyMigration();
+            return true;
         } else {
             LogUtil.s("[b-dash] >>failed to store token");
+            return false;
         }
     }
 

@@ -5,6 +5,9 @@ import android.content.Intent;
 import android.os.Handler;
 import android.os.Looper;
 
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
+
 import com.smart_bdash.mobile.analytics.connect.ConnectClient;
 import com.smart_bdash.mobile.analytics.connect.ConnectClientController;
 import com.smart_bdash.mobile.analytics.connect.ConnectType;
@@ -115,6 +118,14 @@ public class Tracker {
         return instance;
     }
 
+    /**
+     * Tracker インスタンスを取得する
+     * 例外をスローしない {@link #getInstanceOrNull(Context)} も利用できる
+     *
+     * @param context Application Context
+     * @return Tracker インスタンス
+     * @throws NullPointerException インスタンスの生成時(初回の取得時)に context が null の場合
+     */
     public static synchronized Tracker getInstance(Context context) {
         return getInstance(context, (String) null);
     }
@@ -122,14 +133,70 @@ public class Tracker {
     /**
      * プッシュ通知からの起動時に呼び出される
      * 起動時のパラメータをもとにbootType,bootValueを設定したTrackerインスタンスを返す
+     * 例外をスローしない {@link #getInstanceOrNull(Context, Intent)} も利用できる
      *
      * @param context Application Context
      * @param intent 起動時のパラメータ
      * @return Trackerインスタンス
+     * @throws NullPointerException intent が null の場合、またはインスタンスの生成時(初回の取得時)に context が null の場合
      */
     public static synchronized Tracker getInstance(Context context, Intent intent) {
         Tracker tracker = getInstance(context);
+        tracker.setPushBootType(intent);
+        return tracker;
+    }
 
+    /**
+     * Tracker インスタンスを取得する(例外はスローしない)
+     *
+     * @param context Application Context
+     * @return Tracker インスタンス。取得できない場合は null
+     */
+    @Nullable
+    public static synchronized Tracker getInstanceOrNull(@NonNull Context context) {
+        return getInstanceOrNull(context, null);
+    }
+
+    /**
+     * プッシュ通知からの起動時に呼び出される(例外はスローしない)
+     * intent が null の場合は通常の起動として扱う
+     *
+     * @param context Application Context
+     * @param intent 起動時のパラメータ
+     * @return Tracker インスタンス。取得できない場合は null
+     */
+    @Nullable
+    public static synchronized Tracker getInstanceOrNull(@NonNull Context context, @Nullable Intent intent) {
+        if (context == null) {
+            LogUtil.w("Tracker.getInstanceOrNull(): context is null. Pass a non-null Context.");
+            return null;
+        }
+
+        Tracker tracker;
+        try {
+            tracker = getInstance(context);
+        } catch (Throwable e) {
+            LogUtil.w("Tracker.getInstanceOrNull(): initialization failed. " + e);
+            return null;
+        }
+
+        if (intent != null) {
+            try {
+                tracker.setPushBootType(intent);
+            } catch (Throwable e) {
+                // 起動パラメータの取得に失敗しても Tracker は返す
+                LogUtil.w("Tracker.getInstanceOrNull(): failed to read launch parameters from intent. " + e);
+            }
+        }
+        return tracker;
+    }
+
+    /**
+     * 起動時のパラメータをもとにbootType,bootValueを設定する
+     *
+     * @param intent 起動時のパラメータ
+     */
+    private void setPushBootType(Intent intent) {
         // 起動時のパラメータからdID,bdIDを取得
         String dId = intent.getStringExtra(BDashNotification.LAUNCH_DID);
         String bdId = intent.getStringExtra(BDashNotification.LAUNCH_BDID);
@@ -137,11 +204,9 @@ public class Tracker {
         // 取得した値をもとにjsonを作成し、bootValueに設定
         BootValue bootValue = new BootValue(dId, bdId);
         String bootValueJson = new Gson().toJson(bootValue);
-        tracker.setBootType(BootType.BOOT_PUSH, bootValueJson);
+        setBootType(BootType.BOOT_PUSH, bootValueJson);
         // dId/bdId 等の識別子を含むため、秘匿キーをマスクして出力する
         LogUtil.s("setBootType bootValue:" + LogUtil.maskJson(bootValueJson));
-
-        return tracker;
     }
 
     /**
@@ -418,6 +483,10 @@ public class Tracker {
 
     /**
      * データ送信を非同期で実行する
+     * 例外をスローしない {@link #requestSend(HashMap)} も利用できる
+     *
+     * @param build 送信するデータ
+     * @throws NullPointerException build が null の場合
      */
     public void send(HashMap<String, Object> build) {
 
@@ -510,6 +579,28 @@ public class Tracker {
             }
         }
         LogUtil.s(">>send exit.");
+    }
+
+    /**
+     * データ送信を非同期で実行する(例外はスローしない)
+     *
+     * @param build
+     * @return 受付結果
+     */
+    @NonNull
+    public BDashResult requestSend(@NonNull HashMap<String, Object> build) {
+        if (build == null) {
+            String message = "Tracker.requestSend(): build is null. Builder.build() may have failed.";
+            LogUtil.w(message);
+            return BDashResult.invalidArgument(message);
+        }
+        try {
+            send(build);
+            return BDashResult.of(BDashResult.Status.ACCEPTED);
+        } catch (Throwable e) {
+            LogUtil.w("Tracker.requestSend(): internal error. " + e);
+            return BDashResult.internalError(e);
+        }
     }
 
     /**

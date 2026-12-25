@@ -11,4 +11,8 @@ public class BDashNativeSyncException extends Exception{
     public BDashNativeSyncException(){
         super("token sync error.");
     }
+
+    protected BDashNativeSyncException(String message){
+        super(message);
+    }
 }

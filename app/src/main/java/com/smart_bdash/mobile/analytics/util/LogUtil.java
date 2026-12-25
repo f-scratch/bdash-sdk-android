@@ -236,4 +236,15 @@ public class LogUtil {
         }
         return value;
     }
+
+    // 警告ログのタグ
+    public static final String WARNING_TAG = "BDashSDK";
+
+    /**
+     * 警告ログ出力(Debug 状態に関係なく出力する)
+     * @param msg String
+     */
+    public static final void w(String msg) {
+        Log.w(WARNING_TAG, msg);
+    }
 }

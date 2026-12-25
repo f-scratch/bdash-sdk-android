@@ -22,6 +22,8 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Vibrator;
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
 import androidx.core.app.NotificationCompat;
 import androidx.core.app.NotificationManagerCompat;
 import android.text.TextUtils;
@@ -29,12 +31,15 @@ import android.util.Base64;
 
 import java.io.File;
 
+import com.smart_bdash.mobile.analytics.BDashResult;
 import com.smart_bdash.mobile.analytics.MobileSDKManager;
 import com.smart_bdash.mobile.analytics.connect.ConnectClient;
 import com.smart_bdash.mobile.analytics.connect.ConnectType;
 import com.smart_bdash.mobile.analytics.connect.DownloadClient;
+import com.smart_bdash.mobile.analytics.connect.HttpStatusCodeException;
 import com.smart_bdash.mobile.analytics.connect.IConnectAsyncResponse;
 import com.smart_bdash.mobile.analytics.connect.IConnectClientController;
+import com.smart_bdash.mobile.analytics.connect.NetworkNotFoundException;
 import com.smart_bdash.mobile.analytics.connect.factory.AbstractConnectControllerCreator;
 import com.smart_bdash.mobile.analytics.connect.factory.ConnectClientControllerCreator;
 import com.smart_bdash.mobile.analytics.model.Device;
@@ -48,6 +53,8 @@ import com.google.gson.Gson;
 
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.net.SocketTimeoutException;
+import java.net.UnknownHostException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Iterator;
@@ -66,6 +73,17 @@ public class BDashNotification {
 
     private static BDashNotification instance;
     private boolean isProcess;
+
+    // 直近のトークンAPI の失敗内容(成功時は null)
+    private volatile BDashSyncException lastSyncError;
+
+    // 実行中の同期を新メソッド(request〜)で開始したか
+    // 既存メソッドで開始した同期は、既存アプリに影響させないため改修前と同じ挙動にする
+    private volatile boolean isRequestApiSync;
+
+    // 新メソッド(requestDisplay〜)から表示処理を呼んでいるか
+    // 既存メソッドから呼んだ場合は、既存アプリに影響させないため改修前と同じ挙動にする
+    private static final ThreadLocal<Boolean> isRequestApiDisplay = new ThreadLocal<>();
     private MobileSDKManager sdkManager;
     private AbstractConnectControllerCreator connectControllerCreator = new ConnectClientControllerCreator();
 
@@ -87,7 +105,7 @@ public class BDashNotification {
     ExecutorService executor = Executors.newSingleThreadExecutor();
     Handler mainHandler = new Handler(Looper.getMainLooper());
 
-    private ArrayList<NotificationStateListener> stateListener = new ArrayList<>();
+    private final ArrayList<NotificationStateListener> stateListener = new ArrayList<>();
     private PopupNotificationListener popupListener= null;
 
     // Activity を起動したときにプッシュ通知で送られてくる任意パラメーターを取得するキー名
@@ -193,14 +211,35 @@ public class BDashNotification {
 
     /***
      * インスタンス取得
+     * 例外をスローしない {@link #getInstanceOrNull(Context)} も利用できる
      * @param context
      * @return
+     * @throws NullPointerException インスタンスの生成時(初回の取得時)に context が null の場合
      */
     public static synchronized BDashNotification getInstance( Context context ) {
         if( instance == null ) {
             instance = new BDashNotification(context);
         }
         return instance;
+    }
+
+    /***
+     * インスタンス取得(例外はスローしない)
+     * @param context
+     * @return 取得できない場合は null
+     */
+    @Nullable
+    public static synchronized BDashNotification getInstanceOrNull(@NonNull Context context) {
+        if (context == null) {
+            LogUtil.w("BDashNotification.getInstanceOrNull(): context is null. Pass a non-null Context.");
+            return null;
+        }
+        try {
+            return getInstance(context);
+        } catch (Throwable e) {
+            LogUtil.w("BDashNotification.getInstanceOrNull(): initialization failed. " + e);
+            return null;
+        }
     }
 
     /***
@@ -284,24 +323,73 @@ public class BDashNotification {
 
     /***
      * 通知トークンの有効化の一連の処理を開始します。トークンの内部保持後に利用する必要があります。
+     * 例外をスローしない {@link #requestRegisterNotification()} も利用できる
      * @throws BDashBusyException 既に通知ON/OFFの同期が走っている最中は、この例外がスローされます
      */
     public void registerNotification() throws Exception {
-        prepare(true);
+        prepare(true, false);
     }
 
     /***
      * 通知トークンの無効化の一連の処理を開始します。
+     * 例外をスローしない {@link #requestCancelNotification()} も利用できる
      * @throws BDashBusyException  既に通知ON/OFFの同期が走っている最中は、この例外がスローされます
      */
     public void cancelNotification() throws Exception {
-        prepare(false);
+        prepare(false, false);
+    }
+
+    /***
+     * 通知トークンの有効化の一連の処理を開始します。トークンの内部保持後に利用する必要があります。
+     * registerNotification() と異なり例外はスローせず、受付結果を返します。
+     * @return 受付結果(同期の結果は NotificationStateListener で通知)
+     */
+    @NonNull
+    public BDashResult requestRegisterNotification() {
+        return requestSync(true);
+    }
+
+    /***
+     * 通知トークンの無効化の一連の処理を開始します。
+     * cancelNotification() と異なり例外はスローせず、受付結果を返します。
+     * @return 受付結果(同期の結果は NotificationStateListener で通知)
+     */
+    @NonNull
+    public BDashResult requestCancelNotification() {
+        return requestSync(false);
+    }
+
+    /***
+     * register/cancel の受付処理(例外はスローしない)
+     * @param enable
+     * @return
+     */
+    private BDashResult requestSync(boolean enable) {
+        try {
+            MobileSDKManager manager = MobileSDKManager.getInstance();
+            if (manager == null || manager.getContext() == null
+                    || sdkManager == null || sdkManager.getContext() == null) {
+                return BDashResult.of(BDashResult.Status.NOT_INITIALIZED);
+            }
+            if (enable && getRegistrationId() == null) {
+                return BDashResult.of(BDashResult.Status.TOKEN_NOT_STORED);
+            }
+            prepare(enable, true);
+            return BDashResult.of(BDashResult.Status.ACCEPTED);
+        } catch (BDashBusyException e) {
+            return BDashResult.of(BDashResult.Status.BUSY);
+        } catch (Throwable e) {
+            return internalError(enable ? "BDashNotification.requestRegisterNotification()"
+                    : "BDashNotification.requestCancelNotification()", e);
+        }
     }
 
     /**
      * お客様側でプッシュ通知を表示したい場合に呼び出す処理
      * Firebaseから受け取ったBundleを引数とする
+     * 例外をスローしない {@link #requestDisplayNotifyMessage(Bundle)} も利用できる
      * @param bundle
+     * @throws NullPointerException bundle が null の場合
      */
     public void displayNotifyMessage(Bundle bundle){
         LogUtil.s( "[b-dash] >>displayNotifyMessage");
@@ -335,8 +423,10 @@ public class BDashNotification {
     /**
      * お客様側でプッシュ通知を表示したい場合に呼び出す処理(割り込み通知のオーバーレイ有無を変更可能)
      * Firebaseから受け取ったBundleを引数とする
+     * 例外をスローしない {@link #requestDisplayCustomNotifyMessage(Bundle, boolean)} も利用できる
      * @param bundle
      * @param useOverlay
+     * @throws NullPointerException bundle が null の場合
      */
     public void displayCustomNotifyMessage(Bundle bundle, Boolean useOverlay){
         LogUtil.s( "[b-dash] >>displayCustomNotifyMessage(overlay)");
@@ -371,8 +461,10 @@ public class BDashNotification {
     /**
      * お客様側でプッシュ通知を表示したい場合に呼び出す処理(割り込み通知のオプション付き)
      * Firebaseから受け取ったBundleを引数とする
+     * 例外をスローしない {@link #requestDisplayCustomNotifyMessage(Bundle, BDashPopupCustomOption)} も利用できる
      * @param bundle
      * @param option
+     * @throws NullPointerException bundle が null の場合
      */
     public void displayCustomNotifyMessage(Bundle bundle, BDashPopupCustomOption option){
         LogUtil.s( "[b-dash] >>displayCustomNotifyMessage");
@@ -401,6 +493,98 @@ public class BDashNotification {
             notifyMessage(NotificationMessage.decode(data), option);
         }
         logNotifyMessage(data);
+    }
+
+    /**
+     * お客様側でプッシュ通知を表示したい場合に呼び出す処理(例外はスローしない)
+     * Firebaseから受け取ったBundleを引数とする
+     * @param bundle
+     * @return 受付結果
+     */
+    @NonNull
+    public BDashResult requestDisplayNotifyMessage(@NonNull Bundle bundle) {
+        if (bundle == null) {
+            return invalidArgument("BDashNotification.requestDisplayNotifyMessage(): bundle is null.");
+        }
+        isRequestApiDisplay.set(Boolean.TRUE);
+        try {
+            displayNotifyMessage(bundle);
+            return BDashResult.of(BDashResult.Status.ACCEPTED);
+        } catch (Throwable e) {
+            return internalError("BDashNotification.requestDisplayNotifyMessage()", e);
+        } finally {
+            isRequestApiDisplay.remove();
+        }
+    }
+
+    /**
+     * お客様側でプッシュ通知を表示したい場合に呼び出す処理(割り込み通知のオーバーレイ有無を変更可能・例外はスローしない)
+     * Firebaseから受け取ったBundleを引数とする
+     * @param bundle
+     * @param useOverlay
+     * @return 受付結果
+     */
+    @NonNull
+    public BDashResult requestDisplayCustomNotifyMessage(@NonNull Bundle bundle, boolean useOverlay) {
+        if (bundle == null) {
+            return invalidArgument("BDashNotification.requestDisplayCustomNotifyMessage(): bundle is null.");
+        }
+        isRequestApiDisplay.set(Boolean.TRUE);
+        try {
+            displayCustomNotifyMessage(bundle, Boolean.valueOf(useOverlay));
+            return BDashResult.of(BDashResult.Status.ACCEPTED);
+        } catch (Throwable e) {
+            return internalError("BDashNotification.requestDisplayCustomNotifyMessage()", e);
+        } finally {
+            isRequestApiDisplay.remove();
+        }
+    }
+
+    /**
+     * お客様側でプッシュ通知を表示したい場合に呼び出す処理(割り込み通知のオプション付き・例外はスローしない)
+     * Firebaseから受け取ったBundleを引数とする
+     * @param bundle
+     * @param option
+     * @return 受付結果
+     */
+    @NonNull
+    public BDashResult requestDisplayCustomNotifyMessage(@NonNull Bundle bundle, @NonNull BDashPopupCustomOption option) {
+        if (bundle == null) {
+            return invalidArgument("BDashNotification.requestDisplayCustomNotifyMessage(): bundle is null.");
+        }
+        if (option == null) {
+            return invalidArgument("BDashNotification.requestDisplayCustomNotifyMessage(): option is null.");
+        }
+        isRequestApiDisplay.set(Boolean.TRUE);
+        try {
+            displayCustomNotifyMessage(bundle, option);
+            return BDashResult.of(BDashResult.Status.ACCEPTED);
+        } catch (Throwable e) {
+            return internalError("BDashNotification.requestDisplayCustomNotifyMessage()", e);
+        } finally {
+            isRequestApiDisplay.remove();
+        }
+    }
+
+    /**
+     * 引数不正の受付結果を返す
+     * @param message
+     * @return
+     */
+    private static BDashResult invalidArgument(String message) {
+        LogUtil.w(message);
+        return BDashResult.invalidArgument(message);
+    }
+
+    /**
+     * 内部エラーの受付結果を返す
+     * @param api
+     * @param e
+     * @return
+     */
+    private static BDashResult internalError(String api, Throwable e) {
+        LogUtil.w(api + ": internal error. " + e);
+        return BDashResult.internalError(e);
     }
 
     /**
@@ -519,8 +703,9 @@ public class BDashNotification {
     /***
      * サーバーへの通知ON/OFF同期をする前の下準備(ここで通知ONにするか通知OFFにするかを判断する)
      * @param enable
+     * @param byRequestApi 新メソッド(request〜)から呼ばれた場合 true
      */
-    private void prepare( boolean enable) throws Exception{
+    private void prepare( boolean enable, boolean byRequestApi) throws Exception{
         LogUtil.s("[b-dash] >>prepare: " + enable + "  isProcess:" + isProcess);
 
         synchronized (BDashNotification.this) {
@@ -528,20 +713,31 @@ public class BDashNotification {
                 throw new BDashBusyException();
             }
             isProcess = true;
+            // 同期中は次の同期を受け付けないため、記録は1つで足りる
+            isRequestApiSync = byRequestApi;
         }
 
-        // store に反映
-        setEnableNotification(enable);
+        try {
+            // store に反映
+            setEnableNotification(enable);
 
-        if( enable ) {
-            // 有効化する
-            String regId = getRegistrationId();
-            LogUtil.s("[b-dash] >>current regId exists: " + (regId != null));
+            if( enable ) {
+                // 有効化する
+                String regId = getRegistrationId();
+                LogUtil.s("[b-dash] >>current regId exists: " + (regId != null));
 
-            requestTokenRefresh(sdkManager.getContext());
-        } else {
-            // 無効化する
-            _requestTokenDisable();
+                requestTokenRefresh(sdkManager.getContext());
+            } else {
+                // 無効化する
+                _requestTokenDisable();
+            }
+        } catch (Throwable e) {
+            // 新メソッドの場合は、処理を開始できなかったときに Busy のままにしない
+            // 既存メソッドの場合は、既存アプリに影響させないため改修前と同じ挙動にする
+            if (byRequestApi) {
+                processEnd.run();
+            }
+            throw e;
         }
     }
 
@@ -664,15 +860,52 @@ public class BDashNotification {
     /***
      * お客様側のFCMで発行したトークンをSDK側で内部保持するためのメソッド
      * サーバー同期前にお客様側でこのメソッドを呼び出してもらう
+     * トークンを保存できなかった場合も通知しない。保存の結果を受け取りたい場合は {@link #tryStoreFCMToken(Context, String)} を利用できる
      * @param context
      * @param regId
+     * @throws NullPointerException context が null の場合
      */
     public void storeFCMToken(Context context, String regId){
+        saveFCMToken(context, regId);
+    }
+
+    /***
+     * トークンを内部保持する
+     * @param context
+     * @param regId
+     * @return トークンを暗号化ストレージに保存できた場合 true
+     */
+    private boolean saveFCMToken(Context context, String regId){
         // トークンは暗号化ストレージ、機密でないアプリバージョンは平文 prefs に分けて保存する
-        getTokenStorage(context).saveToken(regId);
+        boolean isSaved = getTokenStorage(context).saveToken(regId);
 
         int appVersion = DeviceUtil.getVersionCode(context);
         getPreferences(context).edit().putInt(PROPERTY_APP_VERSION, appVersion).commit();
+        return isSaved;
+    }
+
+    /***
+     * お客様側のFCMで発行したトークンをSDK側で内部保持するためのメソッド(例外はスローしない)
+     * @param context
+     * @param regId null の場合は保存済みのトークンを削除する
+     * @return 受付結果(トークンを保存できなかった場合は TOKEN_NOT_STORED)
+     */
+    @NonNull
+    public BDashResult tryStoreFCMToken(@NonNull Context context, @Nullable String regId) {
+        if (context == null) {
+            return invalidArgument("BDashNotification.tryStoreFCMToken(): context is null.");
+        }
+        try {
+            boolean isSaved = saveFCMToken(context, regId);
+            // トークンを削除する場合(regId が null・空文字)は、保存の成否に関係なく受け付ける
+            if (!isSaved && !TextUtils.isEmpty(regId)) {
+                LogUtil.w("BDashNotification.tryStoreFCMToken(): failed to store the token.");
+                return BDashResult.of(BDashResult.Status.TOKEN_NOT_STORED);
+            }
+            return BDashResult.of(BDashResult.Status.ACCEPTED);
+        } catch (Throwable e) {
+            return internalError("BDashNotification.tryStoreFCMToken()", e);
+        }
     }
 
 
@@ -682,6 +915,11 @@ public class BDashNotification {
      * 同期の失敗 -> NotificationStateListener.onError
      */
     private void _requestTokenDisable() {
+        if (isRequestApiSync) {
+            _requestTokenDisableByRequestApi();
+            return;
+        }
+        // 既存メソッドで開始した同期は、既存アプリに影響させないため改修前と同じ処理にする
         executor.execute(() -> {
             LogUtil.s("[b-dash] >>> _requestTokenDisable run");
             // サーバーに通信
@@ -707,6 +945,52 @@ public class BDashNotification {
         });
     }
 
+    /**
+     * 新メソッド(requestCancelNotification)で開始した通知OFFの同期
+     * 例外が起きても Busy のままにせず、失敗内容(BDashSyncException)をリスナーに通知する
+     */
+    private void _requestTokenDisableByRequestApi() {
+        executor.execute(() -> {
+            LogUtil.s("[b-dash] >>> _requestTokenDisable run");
+            // サーバーに通信
+            boolean isSent;
+            try {
+                isSent = sendDisableNotificationToBackend();
+            } catch (Throwable e) {
+                // 例外が起きた場合も失敗として通知する
+                lastSyncError = new BDashSyncException(BDashSyncException.ErrorType.UNKNOWN,
+                        BDashSyncException.NO_HTTP_STATUS, e);
+                isSent = false;
+            }
+            final boolean result = isSent;
+            final BDashSyncException syncError = result ? null : getLastSyncError();
+
+            mainHandler.post(() -> {
+                synchronized (stateListener) {
+                    try {
+                        if (result) {
+                            setServerEnableNotification(false);
+                            LogUtil.s("[b-dash] >>> 通知を無効化しました");
+                        }
+                    } catch (Throwable e) {
+                        e.printStackTrace();
+                    } finally {
+                        processEnd.run();  // 一連の処理の終端
+                    }
+
+                    LogUtil.s("[b-dash] >>> _requestTokenDisable end");
+                    if(result) {
+                        notifyListenerEach(true, false, -1, null);
+                    } else {
+                        LogUtil.w("BDashNotification: failed to sync notification OFF. " + syncError);
+                        notifyListenerEach(false, false, NotificationStateListener.ERROR_CONNECT, syncError);
+                    }
+
+                }
+            });
+        });
+    }
+
     /***
      * トークンをリフレッシュする
      * @param context
@@ -723,6 +1007,11 @@ public class BDashNotification {
      * @param context
      */
     void _requestTokenRefresh(final Context context) {
+        if (isRequestApiSync) {
+            _requestTokenRefreshByRequestApi(context);
+            return;
+        }
+        // 既存メソッドで開始した同期は、既存アプリに影響させないため改修前と同じ処理にする
 
         final EventListener listener = getListener();
         if (listener == null) return;
@@ -759,6 +1048,75 @@ public class BDashNotification {
         });
     }
 
+    /**
+     * 新メソッド(requestRegisterNotification)で開始した通知ONの同期
+     * 例外が起きても Busy のままにせず、失敗内容(BDashSyncException)をリスナーに通知する
+     * @param context
+     */
+    private void _requestTokenRefreshByRequestApi(final Context context) {
+
+        final EventListener listener = getListener();
+        if (listener == null) {
+            // Busy のままにしない
+            processEnd.run();
+            return;
+        }
+
+        executor.execute(() -> {
+            LogUtil.s("[b-dash] >>> requestTokenRefresh run");
+
+            String regId;
+            try {
+                regId = getRegistrationId();
+            } catch (Throwable e) {
+                regId = null;
+            }
+
+            //トークンが内部保持されていない時点でトークン同期はキャンセルする
+            //(続けると通知OFFと同じリクエストになるため、ここで終了する)
+            if (regId == null) {
+                LogUtil.s("[b-dash] >>token failed.");
+                mainHandler.post(() -> {
+                    processEnd.run();
+                    try {
+                        setEnableNotification(false); // 自動通知有効化を無効にする
+                    } catch (Throwable e) {
+                        e.printStackTrace();
+                    }
+                    LogUtil.w("BDashNotification: failed to sync notification ON. The token is not stored.");
+                    // トークンを内部保持する前に同期を走らせようとした
+                    notifyListenerEach(false, false, NotificationStateListener.ERROR_FCM_READY, null);
+                    notifyFCMEach(false);
+                });
+                return;
+            }
+
+            boolean isRegistered;
+            try {
+                isRegistered = listener.onRegistered(context, regId);
+            } catch (Throwable e) {
+                // 例外が起きた場合も失敗として通知する
+                lastSyncError = new BDashSyncException(BDashSyncException.ErrorType.UNKNOWN,
+                        BDashSyncException.NO_HTTP_STATUS, e);
+                isRegistered = false;
+            }
+            final boolean isSuccess = isRegistered;
+            final BDashSyncException syncError = isSuccess ? null : getLastSyncError();
+
+            mainHandler.post(() -> {
+                LogUtil.s("[b-dash] >>requestTokenRefresh end");
+                processEnd.run();
+
+                if (isSuccess) {
+                    notifyListenerEach(true, true, -1, null);
+                } else {
+                    LogUtil.w("BDashNotification: failed to sync notification ON. " + syncError);
+                    notifyListenerEach(false, false, NotificationStateListener.ERROR_CONNECT, syncError);
+                }
+            });
+        });
+    }
+
     /***
      * トークンの有効化 / BDash サーバーにトークンID を通知する
      */
@@ -784,8 +1142,10 @@ public class BDashNotification {
      * @return
      */
     private boolean requestTokenAPI( String notificationId ) {
+        lastSyncError = null;
         JsonToken token = JsonKey.createJsonTokenFields();
         token.notificationId = notificationId;
+        final Throwable[] responseError = new Throwable[1];
         try {
             String request = LogicUtil.createJsonRequestByJsonToken(token);
             // FCMトークン(notificationId)等を含むため、秘匿キーをマスクして出力する
@@ -800,6 +1160,7 @@ public class BDashNotification {
 
                 @Override
                 public void onPostExecuteImpl(ConnectClient client, Throwable exception) throws Exception {
+                    responseError[0] = exception;
                     if( hookResponse!=null ){
                         hookResponse.onPostExecuteImpl(client, exception);
                     }
@@ -818,13 +1179,56 @@ public class BDashNotification {
             if( client.getResponseCode() != ConnectClient.SUCCESS ){
                 LogUtil.s(">>resultCode: " + client.getResponseCode() );
                 // error
+                Throwable error = client.getError() != null ? client.getError() : responseError[0];
+                lastSyncError = createSyncException(client.getResponseCode(), error);
                 return false;
             }
         } catch( Exception e ) {
+            lastSyncError = new BDashSyncException(BDashSyncException.ErrorType.UNKNOWN,
+                    BDashSyncException.NO_HTTP_STATUS, e);
             return false;
         }
 
         return true;
+    }
+
+    /**
+     * トークンAPI の失敗内容から BDashSyncException を作成する
+     * @param responseCode
+     * @param error
+     * @return
+     */
+    static BDashSyncException createSyncException(int responseCode, Throwable error) {
+        // オフライン時はレスポンスコードが 500 になるため、例外で判定する
+        if (error instanceof NetworkNotFoundException || error instanceof UnknownHostException) {
+            return new BDashSyncException(BDashSyncException.ErrorType.NETWORK_UNAVAILABLE,
+                    BDashSyncException.NO_HTTP_STATUS, error);
+        }
+        if (error instanceof SocketTimeoutException) {
+            return new BDashSyncException(BDashSyncException.ErrorType.TIMEOUT,
+                    BDashSyncException.NO_HTTP_STATUS, error);
+        }
+        // ConnectClient は 200 以外のときにレスポンスコードを設定してから HttpStatusCodeException をスローする
+        if ((error instanceof HttpStatusCodeException || error == null) && responseCode > 0) {
+            return new BDashSyncException(BDashSyncException.ErrorType.HTTP_ERROR,
+                    responseCode, error);
+        }
+        return new BDashSyncException(BDashSyncException.ErrorType.UNKNOWN,
+                BDashSyncException.NO_HTTP_STATUS, error);
+    }
+
+    /**
+     * 直近のトークンAPI の失敗内容を返す
+     * 取得できない場合は UNKNOWN を返す
+     * @return
+     */
+    private BDashSyncException getLastSyncError() {
+        BDashSyncException error = lastSyncError;
+        if (error == null) {
+            error = new BDashSyncException(BDashSyncException.ErrorType.UNKNOWN,
+                    BDashSyncException.NO_HTTP_STATUS, null);
+        }
+        return error;
     }
 
 
@@ -863,6 +1267,37 @@ public class BDashNotification {
 
         }
     }
+
+    /**
+     * リスナーへの通知(新メソッドで開始した同期用)
+     * 1つのリスナーで例外が起きても、残りのリスナーには通知する
+     * @param success
+     * @param is_enable
+     * @param errorType
+     * @param exception
+     */
+    private void notifyListenerEach( boolean success, boolean is_enable, int errorType, Throwable exception ) {
+        synchronized (stateListener) {
+            if (stateListener.size() == 0) return;
+
+            for( int i=0 ; i<stateListener.size() ; i++ ) {
+                try {
+                    if (success) {
+                        if (is_enable) {
+                            stateListener.get(i).onEnable();
+                        } else {
+                            stateListener.get(i).onDisable();
+                        }
+                    } else {
+                        stateListener.get(i).onError(errorType, exception);
+                    }
+                } catch (Throwable e) {
+                    // 呼び出し先でのクラッシュ. SDK としては exception を出すのみ.
+                    e.printStackTrace();
+                }
+            }
+        }
+    }
     private void notifyFCMStartListener() {
         notifyFCM_TrueStart_FalseError(true);
     }
@@ -886,6 +1321,30 @@ public class BDashNotification {
             } catch (Throwable e) {
                 // 呼び出し先でのクラッシュ. SDK としては exception を出すのみ.
                 e.printStackTrace();
+            }
+        }
+    }
+
+    /**
+     * FCM の状態の通知(新メソッドで開始した同期用)
+     * 1つのリスナーで例外が起きても、残りのリスナーには通知する
+     * @param isStart
+     */
+    private void notifyFCMEach( boolean isStart) {
+        synchronized (stateListener) {
+            if (stateListener.size() == 0) return;
+
+            for( int i=0 ; i<stateListener.size() ; i++ ) {
+                try {
+                    if (isStart) {
+                        stateListener.get(i).onFCMStart();
+                    } else {
+                        stateListener.get(i).onFCMErrorNotInitialized();
+                    }
+                } catch (Throwable e) {
+                    // 呼び出し先でのクラッシュ. SDK としては exception を出すのみ.
+                    e.printStackTrace();
+                }
             }
         }
     }
@@ -1050,13 +1509,35 @@ public class BDashNotification {
             // 独自のリッチ通知
             notifyMessageSyncWithRichUI(message, MobileSDKManager.getInstance().getContext(), option);
         } else {
+            // 新メソッド(requestDisplay〜)から呼んでいるか
+            // 別スレッドからは呼び出し元の印を参照できないため、スレッドを作る前に取得する
+            final boolean byRequestApi = Boolean.TRUE.equals(isRequestApiDisplay.get());
             Thread thread = new Thread(new Runnable() {
                 @Override
                 public void run() {
-                    notifyMessageSync(message);
+                    runNotifyTask(() -> notifyMessageSync(message), byRequestApi);
                 }
             }, "NotificationThread");
             thread.start();
+        }
+    }
+
+    /***
+     * 通常のプッシュ通知の表示処理を実行する(NotificationThread で呼ばれる)
+     * 新メソッド(requestDisplay〜)から呼んだ場合は、例外が発生してもクラッシュさせず、警告ログを出力する
+     * 既存メソッドから呼んだ場合は、既存アプリに影響させないため改修前と同じ挙動にする
+     * @param task
+     * @param byRequestApi 新メソッド(requestDisplay〜)から呼んだ場合 true
+     */
+    static void runNotifyTask(Runnable task, boolean byRequestApi) {
+        if (!byRequestApi) {
+            task.run();
+            return;
+        }
+        try {
+            task.run();
+        } catch (Throwable e) {
+            LogUtil.w("BDashNotification: failed to display the notification. " + e);
         }
     }
 
@@ -1346,8 +1827,18 @@ public class BDashNotification {
      * @return
      */
     private static Boolean isForeground(Context context) {
+        // 新メソッド(requestDisplay〜)から呼んだ場合は、取得できないときにバックグラウンドとして扱う
+        // 既存メソッドから呼んだ場合は、既存アプリに影響させないため改修前と同じ挙動にする
+        final boolean byRequestApi = Boolean.TRUE.equals(isRequestApiDisplay.get());
         ActivityManager am = (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
+        if (am == null && byRequestApi) {
+            return false;
+        }
         List<ActivityManager.RunningAppProcessInfo> runningProcess = am.getRunningAppProcesses();
+        // 取得できない場合は null が返る
+        if (runningProcess == null && byRequestApi) {
+            return false;
+        }
         for(ActivityManager.RunningAppProcessInfo processInfo : runningProcess) {
             if (processInfo.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND) {
                 return true;
